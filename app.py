@@ -5,16 +5,6 @@
 import os
 import re
 from flask import Flask, request, abort
-from linebot.v3 import WebhookHandler
-from linebot.v3.messaging import (
-    Configuration,
-    ApiClient,
-    MessagingApi,
-    ReplyMessageRequest,
-    TextMessage,
-)
-from linebot.v3.webhooks import MessageEvent, TextMessageContent
-from linebot.v3.exceptions import InvalidSignatureError
 
 from calculator import calculate_ev, format_result, format_help
 
@@ -24,60 +14,104 @@ app = Flask(__name__)
 CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 
-configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
-handler = WebhookHandler(CHANNEL_SECRET)
+# 啟動時檢查環境變數
+print(f"[啟動檢查] CHANNEL_SECRET 長度: {len(CHANNEL_SECRET)}", flush=True)
+print(f"[啟動檢查] CHANNEL_ACCESS_TOKEN 長度: {len(CHANNEL_ACCESS_TOKEN)}", flush=True)
 
-# ── 使用者對話狀態（MVP 用 in-memory，正式版換 Redis）────
+if not CHANNEL_SECRET or not CHANNEL_ACCESS_TOKEN:
+    print("[警告] LINE 環境變數未設定！", flush=True)
+
+# 載入 LINE SDK
+try:
+    from linebot.v3 import WebhookHandler
+    from linebot.v3.messaging import (
+        Configuration,
+        ApiClient,
+        MessagingApi,
+        ReplyMessageRequest,
+        TextMessage,
+    )
+    from linebot.v3.webhooks import MessageEvent, TextMessageContent
+    from linebot.v3.exceptions import InvalidSignatureError
+
+    configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
+    handler = WebhookHandler(CHANNEL_SECRET)
+    LINE_SDK_OK = True
+    print("[啟動檢查] LINE SDK 載入成功", flush=True)
+except Exception as e:
+    LINE_SDK_OK = False
+    handler = None
+    print(f"[錯誤] LINE SDK 載入失敗: {e}", flush=True)
+
+# ── 使用者對話狀態 ────────────────────────────────────────
 sessions = {}
 
 
-def get_session(user_id: str) -> dict:
+def get_session(user_id):
     if user_id not in sessions:
         sessions[user_id] = {"state": "IDLE", "prizes": [], "price": 0}
     return sessions[user_id]
 
 
-def reset_session(user_id: str):
+def reset_session(user_id):
     sessions[user_id] = {"state": "IDLE", "prizes": [], "price": 0}
+
+
+# ── 健康檢查 ──────────────────────────────────────────────
+@app.route("/", methods=["GET"])
+def health_check():
+    return "ichiban kuji bot is running"
 
 
 # ── Webhook endpoint ──────────────────────────────────────
 @app.route("/callback", methods=["POST"])
 def callback():
+    if not LINE_SDK_OK:
+        print("[錯誤] LINE SDK 未載入", flush=True)
+        abort(500)
+
     signature = request.headers.get("X-Line-Signature", "")
     body = request.get_data(as_text=True)
+    print(f"[Webhook] 收到請求", flush=True)
 
     try:
         handler.handle(body, signature)
     except InvalidSignatureError:
+        print("[錯誤] 簽名驗證失敗", flush=True)
         abort(400)
+    except Exception as e:
+        print(f"[錯誤] webhook 處理出錯: {e}", flush=True)
+        abort(500)
 
     return "OK"
 
 
 # ── 訊息處理 ──────────────────────────────────────────────
-@handler.add(MessageEvent, message=TextMessageContent)
-def handle_message(event: MessageEvent):
-    user_id = event.source.user_id
-    text = event.message.text.strip()
-    session = get_session(user_id)
+if LINE_SDK_OK:
+    @handler.add(MessageEvent, message=TextMessageContent)
+    def handle_message(event):
+        user_id = event.source.user_id
+        text = event.message.text.strip()
+        session = get_session(user_id)
 
-    reply = route_message(user_id, text, session)
+        print(f"[訊息] 使用者說: {text}", flush=True)
+        reply = route_message(user_id, text, session)
 
-    with ApiClient(configuration) as api_client:
-        api = MessagingApi(api_client)
-        api.reply_message(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[TextMessage(text=reply)],
-            )
-        )
+        try:
+            with ApiClient(configuration) as api_client:
+                api = MessagingApi(api_client)
+                api.reply_message(
+                    ReplyMessageRequest(
+                        reply_token=event.reply_token,
+                        messages=[TextMessage(text=reply)],
+                    )
+                )
+            print("[回覆] 成功", flush=True)
+        except Exception as e:
+            print(f"[錯誤] 回覆失敗: {e}", flush=True)
 
 
-def route_message(user_id: str, text: str, session: dict) -> str:
-    """根據狀態和輸入內容分派處理"""
-
-    # ── 全域指令（任何狀態都能觸發）──
+def route_message(user_id, text, session):
     if text in ("說明", "help", "幫助", "?", "？"):
         reset_session(user_id)
         return format_help()
@@ -86,14 +120,12 @@ def route_message(user_id: str, text: str, session: dict) -> str:
         reset_session(user_id)
         return "已清除，輸入「新計算」重新開始 👍"
 
-    # ── 嘗試快速模式（一次貼完所有資料）──
     if session["state"] == "IDLE" and "\n" in text:
         result = try_quick_parse(text)
         if result:
             reset_session(user_id)
             return result
 
-    # ── 狀態機 ──
     state = session["state"]
 
     if state == "IDLE":
@@ -107,18 +139,14 @@ def route_message(user_id: str, text: str, session: dict) -> str:
         return format_help()
 
 
-# ── 各狀態處理 ──────────────────────────────────────────────
-
-def handle_idle(user_id: str, text: str, session: dict) -> str:
+def handle_idle(user_id, text, session):
     if text in ("新計算", "開始", "start", "新", "計算"):
         session["state"] = "WAIT_PRICE"
         return "👋 開始新的一番賞計算！\n\n請輸入「單抽價格」（純數字）\n例如：680"
-
-    # 不認識的訊息，給說明
     return format_help()
 
 
-def handle_wait_price(user_id: str, text: str, session: dict) -> str:
+def handle_wait_price(user_id, text, session):
     price = parse_number(text)
     if price is None or price <= 0:
         return "⚠️ 請輸入有效的數字金額，例如：680"
@@ -138,22 +166,18 @@ def handle_wait_price(user_id: str, text: str, session: dict) -> str:
     )
 
 
-def handle_wait_prizes(user_id: str, text: str, session: dict) -> str:
-    # 使用者說「完成」→ 計算結果
+def handle_wait_prizes(user_id, text, session):
     if text in ("完成", "done", "ok", "好了", "結束"):
         if not session["prizes"]:
             return "⚠️ 還沒有輸入任何獎品喔！請先輸入至少一個獎品。"
-
         result = calculate_ev(session["prizes"], session["price"])
         reset_session(user_id)
         return format_result(result)
 
-    # 嘗試解析獎品
     prize = parse_prize_line(text)
     if prize:
         session["prizes"].append(prize)
         count = len(session["prizes"])
-
         if prize["remaining"] == 0:
             return f"📝 #{count} {prize['name']}：已抽走 ❌\n繼續輸入下一個，或傳「完成」計算。"
         else:
@@ -171,42 +195,26 @@ def handle_wait_prizes(user_id: str, text: str, session: dict) -> str:
     )
 
 
-# ── 快速模式解析 ──────────────────────────────────────────
-
-def try_quick_parse(text: str) -> str | None:
-    """
-    嘗試一次解析完整輸入：
-    第一行：單抽價格
-    後續行：賞名,剩餘數,估價
-    """
+def try_quick_parse(text):
     lines = [l.strip() for l in text.strip().split("\n") if l.strip()]
-
     if len(lines) < 2:
         return None
-
-    # 第一行必須是純數字（單抽價格）
     price = parse_number(lines[0])
     if price is None or price <= 0:
         return None
-
     prizes = []
     for line in lines[1:]:
         prize = parse_prize_line(line)
         if prize is None:
-            return None  # 有任何一行解析失敗就放棄快速模式
+            return None
         prizes.append(prize)
-
     if not prizes:
         return None
-
     result = calculate_ev(prizes, price)
     return format_result(result)
 
 
-# ── 解析工具 ──────────────────────────────────────────────
-
-def parse_number(text: str) -> int | None:
-    """從文字中提取數字"""
+def parse_number(text):
     cleaned = text.replace(",", "").replace("¥", "").replace("￥", "").replace("元", "").strip()
     try:
         return int(float(cleaned))
@@ -214,39 +222,27 @@ def parse_number(text: str) -> int | None:
         return None
 
 
-def parse_prize_line(text: str) -> dict | None:
-    """
-    解析獎品行，支援多種格式：
-    - 'A賞 五條悟,1,8000'
-    - 'A賞,1,8000'
-    - 'A賞 1 8000'
-    """
-    # 先嘗試逗號分隔
+def parse_prize_line(text):
     parts = re.split(r"[,，]", text)
-
     if len(parts) == 3:
         name = parts[0].strip()
         remaining = parse_number(parts[1])
         value = parse_number(parts[2])
-
         if name and remaining is not None and value is not None and remaining >= 0 and value >= 0:
             return {"name": name, "remaining": remaining, "value": value}
 
-    # 嘗試空白分隔（取最後兩個數字）
     tokens = text.strip().split()
     if len(tokens) >= 3:
         value = parse_number(tokens[-1])
         remaining = parse_number(tokens[-2])
         name = " ".join(tokens[:-2])
-
         if name and remaining is not None and value is not None and remaining >= 0 and value >= 0:
             return {"name": name, "remaining": remaining, "value": value}
 
     return None
 
 
-# ── 啟動 ──────────────────────────────────────────────────
-
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
+    print(f"[啟動] port {port}", flush=True)
     app.run(host="0.0.0.0", port=port, debug=False)
